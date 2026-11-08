@@ -15,6 +15,7 @@
  *   GET /light       night vision and white light; ?ir=auto|on|off&white=0|1
  *   GET /ptz?dir=    pan/tilt: up|down|left|right keeps moving while repeated
  *                    (at least every PTZ_HOLD_MS), stop stops
+ *   GET /tour        patrol: saved views as JSON; POST action=add|del|stay|on
  *   GET /status      read-only diagnostics: routes, DNS, Wi-Fi link, mounts, viewers
  *
  * Recordings (anyka_ipc writes one MP4 a minute to /mnt/record/2026Y10M19D19H/
@@ -89,6 +90,11 @@
 #define WHITE_LED        "/sys/user-gpio/WHITE_LED"
 #define VI_HANDLE        100		/* what anyka_ipc itself passes */
 #define PTZ_HOLD_MS      700		/* motor stops unless the browser repeats within this */
+#define PTZ_IDLE         1		/* anyka_ipc's PTZ_INIT_OK: the motor is not moving */
+#define TOUR_MAX         16		/* saved views in the patrol */
+#define TOUR_STAY_MAX    3600		/* seconds on one view */
+#define TOUR_BOOT_DELAY_S 60		/* let anyka_ipc finish the motor self-check first */
+#define TOUR_TURN_MAX_MS 60000		/* give up waiting for one move after this */
 #define REQ_MAX          4096
 #define BODY_MAX         2048
 #define KEEP_DAYS        14		/* recordings older than this are deleted */
@@ -127,6 +133,10 @@ extern int ak_misc_photosensitive_set_status_ex(int mode);
 /* The Yi app's pan/tilt calls: direction 1 up, 2 down, 3 left, 4 right; speed is ignored. */
 extern int yi_p2p_on_ptz_direction_ctrl(int direction, uint32_t speed);
 extern int yi_p2p_on_ptz_direction_ctrl_stop(void);
+extern int ak_drv_ptz_turn_to_pos(int h, int v);
+extern int ak_drv_ptz_get_h_cur_pos(void);
+extern int ak_drv_ptz_get_v_cur_pos(void);
+extern int ak_drv_ptz_get_status(unsigned int axis, int *status);
 /* 0 = stop recording, 1 = all the time (plan), 2 = on motion. The Yi app's
  * yi_p2p_on_set_sd_record_stop() calls this too, but then also saves
  * yi_cfg.ini to flash; called directly, nothing is written. */
@@ -867,6 +877,254 @@ static void *ptz_watchdog(void *arg)
 	return NULL;
 }
 
+/* ---------- patrol: the saved views, one after another, in a circle ---------- */
+
+/* anyka_ipc's own preset and cruise functions are empty, so the patrol is here.
+ * It moves the motors with ak_drv_ptz_turn_to_pos, the call anyka_ipc itself
+ * uses. yi_p2p_on_ptz_jump_to_point would also save yi_cfg to the flash on
+ * every move. The views are kept on the card, in debug/tour.conf. */
+struct tour_point {
+	int h, v;
+	int stay;	/* seconds */
+};
+
+static struct tour_point tour_points[TOUR_MAX];	/* all tour_* under ptz_lock */
+static int tour_count, tour_on;
+static int tour_at = -1;	/* the view it is on or going to, -1 = none */
+static int tour_gen;		/* the list changed or the patrol stopped or started */
+
+static void tour_save_locked(void)
+{
+	char path[160], buf[640];
+	size_t pos;
+	int i;
+
+	pos = snprintf(buf, sizeof(buf), "ON=%d\n", tour_on);
+	for (i = 0; i < tour_count; i++)
+		pos += snprintf(buf + pos, sizeof(buf) - pos, "POINT=%d,%d,%d\n",
+				tour_points[i].h, tour_points[i].v, tour_points[i].stay);
+	sd_path(path, sizeof(path), "debug/tour.conf");
+	if (write_text(path, buf, pos) < 0)
+		logmsg("cannot save %s: %s\n", path, strerror(errno));
+}
+
+/* h,v,stay at the start of a line. No sscanf: the camera's uClibc does not have it. */
+static int tour_parse(const char *s, struct tour_point *p)
+{
+	char *end;
+
+	p->h = strtol(s, &end, 10);
+	if (*end != ',')
+		return 0;
+	p->v = strtol(end + 1, &end, 10);
+	if (*end != ',')
+		return 0;
+	p->stay = strtol(end + 1, &end, 10);
+	return (*end == '\0' || *end == '\r' || *end == '\n') && p->h >= 0 && p->v >= 0 &&
+	       p->stay >= 1 && p->stay <= TOUR_STAY_MAX;
+}
+
+static void tour_load(void)
+{
+	char path[160], buf[640];
+	const char *line = buf;
+	struct tour_point p;
+	int on = 0;
+
+	sd_path(path, sizeof(path), "debug/tour.conf");
+	if (read_text(path, buf, sizeof(buf)) < 0)
+		return;
+	while (line && *line) {
+		if (!strncmp(line, "ON=", 3))
+			on = atoi(line + 3);
+		if (!strncmp(line, "POINT=", 6) && tour_parse(line + 6, &p) && tour_count < TOUR_MAX)
+			tour_points[tour_count++] = p;
+		line = strchr(line, '\n');
+		if (line)
+			line++;
+	}
+	tour_on = on && tour_count >= 2;
+	logmsg("patrol: %d views, %s\n", tour_count, tour_on ? "on" : "off");
+}
+
+static int motor_idle(void)
+{
+	int h = 0, v = 0;
+
+	return ak_drv_ptz_get_status(0, &h) == 0 && ak_drv_ptz_get_status(1, &v) == 0 &&
+	       h == PTZ_IDLE && v == PTZ_IDLE;
+}
+
+static int motor_wait_idle(int ms)
+{
+	for (; ms > 0; ms -= 50) {
+		if (motor_idle())
+			return 1;
+		usleep(50000);
+	}
+	return motor_idle();
+}
+
+static int tour_unchanged(int gen)
+{
+	int same;
+
+	pthread_mutex_lock(&ptz_lock);
+	same = tour_on && tour_gen == gen;
+	pthread_mutex_unlock(&ptz_lock);
+	return same;
+}
+
+static void *tour_thread(void *arg)
+{
+	const char *delay = getenv("LOCALCAM_DELAY");
+	struct tour_point p;
+	int next = 0, gen, ms;
+
+	(void)arg;
+	sleep(delay ? atoi(delay) : TOUR_BOOT_DELAY_S);
+	for (;;) {
+		pthread_mutex_lock(&ptz_lock);
+		if (!tour_on || tour_count < 2) {
+			tour_at = -1;
+			pthread_mutex_unlock(&ptz_lock);
+			next = 0;
+			usleep(500000);
+			continue;
+		}
+		if (next >= tour_count)
+			next = 0;	/* after the last view comes the first */
+		p = tour_points[next];
+		tour_at = next;
+		gen = tour_gen;
+		pthread_mutex_unlock(&ptz_lock);
+
+		/* Not idle yet: the arrows have just been used. */
+		if (!motor_wait_idle(5000)) {
+			sleep(1);
+			continue;
+		}
+		pthread_mutex_lock(&ptz_lock);
+		if (!tour_on || tour_gen != gen) {
+			pthread_mutex_unlock(&ptz_lock);
+			continue;
+		}
+		ak_drv_ptz_turn_to_pos(p.h, p.v);	/* -1 also means already there */
+		pthread_mutex_unlock(&ptz_lock);
+
+		usleep(300000);		/* the motor threads have to pick it up */
+		for (ms = 0; ms < TOUR_TURN_MAX_MS && !motor_idle(); ms += 100)
+			usleep(100000);
+		if (ms >= TOUR_TURN_MAX_MS)
+			logmsg("patrol: the motor did not finish the move in time\n");
+
+		for (ms = 0; ms < p.stay * 1000 && tour_unchanged(gen); ms += 200)
+			usleep(200000);
+		if (tour_unchanged(gen))
+			next++;
+	}
+	return NULL;
+}
+
+static void tour_json(struct sbuf *b, const char *err)
+{
+	int i;
+
+	pthread_mutex_lock(&ptz_lock);
+	sb_printf(b, "{\"on\":%d,\"at\":%d,\"error\":", tour_on, tour_at);
+	sb_json(b, err ? err : "");
+	sb_add(b, ",\"points\":[", 11);
+	for (i = 0; i < tour_count; i++)
+		sb_printf(b, "%s{\"h\":%d,\"v\":%d,\"stay\":%d}", i ? "," : "",
+			  tour_points[i].h, tour_points[i].v, tour_points[i].stay);
+	pthread_mutex_unlock(&ptz_lock);
+	sb_add(b, "]}\n", 3);
+}
+
+/* Adds the view the camera is looking at now. Called with ptz_lock held. */
+static const char *tour_add_locked(int stay, int idle)
+{
+	const struct tour_point *last = tour_count ? &tour_points[tour_count - 1] : NULL;
+	int h, v;
+
+	if (tour_on)
+		return "Prvo zaustavi kruženje.";
+	if (tour_count >= TOUR_MAX)
+		return "Spremljeno je najviše točaka.";
+	if (stay < 1 || stay > TOUR_STAY_MAX)
+		return "Zadržavanje mora biti od 1 do 3600 sekundi.";
+	if (!idle)
+		return "Motor se još kreće, pokušaj ponovno.";
+	h = ak_drv_ptz_get_h_cur_pos();
+	v = ak_drv_ptz_get_v_cur_pos();
+	h = h < 0 ? 0 : h;
+	v = v < 0 ? 0 : v;
+	if (last && last->h == h && last->v == v)
+		return "Ta je točka već spremljena, prvo pomakni kameru.";
+	tour_points[tour_count].h = h;
+	tour_points[tour_count].v = v;
+	tour_points[tour_count].stay = stay;
+	tour_count++;
+	return NULL;
+}
+
+/* GET /tour, or POST /tour with action=add&stay=S, del&i=N, stay&i=N&stay=S, on&on=0|1. */
+static void handle_tour(int fd, const char *body)
+{
+	struct sbuf b = { 0 };
+	const char *err = NULL;
+	char action[8] = "", v[16];
+	int i = -1, stay = 0, on = 0, idle = 0;
+
+	if (body) {
+		form_get(body, "action", action, sizeof(action));
+		if (form_get(body, "i", v, sizeof(v)) > 0)
+			i = atoi(v);
+		if (form_get(body, "stay", v, sizeof(v)) > 0)
+			stay = atoi(v);
+		if (form_get(body, "on", v, sizeof(v)) > 0)
+			on = v[0] == '1';
+		if (!strcmp(action, "add"))
+			idle = motor_wait_idle(2000);	/* a released arrow finishes its step */
+
+		pthread_mutex_lock(&ptz_lock);
+		if (!strcmp(action, "add")) {
+			err = tour_add_locked(stay, idle);
+		} else if (!strcmp(action, "on")) {
+			if (on && tour_count < 2) {
+				err = "Trebaju barem dvije točke.";
+			} else {
+				tour_on = on;
+				tour_gen++;
+			}
+		} else if ((!strcmp(action, "del") || !strcmp(action, "stay")) &&
+			   (i < 0 || i >= tour_count)) {
+			err = "Nema te točke.";
+		} else if (!strcmp(action, "del")) {
+			memmove(&tour_points[i], &tour_points[i + 1],
+				(tour_count - i - 1) * sizeof(tour_points[0]));
+			tour_count--;
+			tour_gen++;
+			if (tour_count < 2)
+				tour_on = 0;
+		} else if (!strcmp(action, "stay")) {
+			if (stay < 1 || stay > TOUR_STAY_MAX)
+				err = "Zadržavanje mora biti od 1 do 3600 sekundi.";
+			else
+				tour_points[i].stay = stay;
+		} else {
+			err = "Nepoznata radnja.";
+		}
+		if (!err)
+			tour_save_locked();
+		pthread_mutex_unlock(&ptz_lock);
+		if (!err)
+			logmsg("patrol: %s (set from browser)\n", action);
+	}
+	tour_json(&b, err);
+	send_json(fd, &b);
+}
+
 static void handle_ptz(int fd, const char *query)
 {
 	const char *p = query ? strstr(query, "dir=") : NULL;
@@ -888,6 +1146,13 @@ static void handle_ptz(int fd, const char *query)
 	if (dir == 0) {
 		ptz_stop_locked();
 	} else {
+		/* The arrows take the camera back from the patrol. */
+		if (tour_on) {
+			tour_on = 0;
+			tour_gen++;
+			tour_save_locked();
+			logmsg("patrol: off, the arrows were used\n");
+		}
 		/* Repeating the same direction only extends the deadline;
 		 * re-issuing it would stop and restart the motor. */
 		if (ptz_dir != dir) {
@@ -2041,6 +2306,7 @@ static void handle_status(int fd)
 	pos = append_file(buf, pos, size, "Wi-Fi link", "/proc/net/wireless");
 	pos = append_file(buf, pos, size, "mounts", "/proc/mounts");
 	pos += snprintf(buf + pos, size - pos, "--- pan/tilt\n%s\n", ptz_names[ptz_dir]);
+	pos += snprintf(buf + pos, size - pos, "--- patrol\n%s, %d views\n", tour_on ? "on" : "off", tour_count);
 	pos += snprintf(buf + pos, size - pos, "--- recording\n%s, kept %d days, clock %s\n",
 			rec_on < 0 ? "on (anyka_ipc's own setting)" : rec_on ? "on" : "off", keep_days,
 			time(NULL) >= SANE_TIME ? "set" : "NOT SET");
@@ -2248,7 +2514,7 @@ static void handle_post(int fd, const char *path, const char *req, const char *b
 	char token[8];
 
 	if (strcmp(path, "/record") && strcmp(path, "/rec/delete") &&
-	    strcmp(path, "/upload") && strcmp(path, "/upload/test"))
+	    strcmp(path, "/upload") && strcmp(path, "/upload/test") && strcmp(path, "/tour"))
 		send_status(fd, "405 Method Not Allowed", "GET only\n");
 	else if (!header_get(req, "X-Localcam", token, sizeof(token)) || strcmp(token, "1"))
 		send_status(fd, "403 Forbidden", "missing X-Localcam header\n");
@@ -2258,6 +2524,8 @@ static void handle_post(int fd, const char *path, const char *req, const char *b
 		handle_rec_delete(fd, body);
 	else if (!strcmp(path, "/upload"))
 		handle_upload(fd, body);
+	else if (!strcmp(path, "/tour"))
+		handle_tour(fd, body);
 	else
 		handle_upload_test(fd, body);
 }
@@ -2332,6 +2600,8 @@ static void *client_thread(void *arg)
 		handle_status(fd);
 	else if (!strcmp(path, "/ptz"))
 		handle_ptz(fd, query);
+	else if (!strcmp(path, "/tour"))
+		handle_tour(fd, NULL);
 	else if (!strcmp(path, "/light"))
 		handle_light(fd, query);
 	else if (!strcmp(path, "/image"))
@@ -2396,9 +2666,12 @@ static void *server_thread(void *arg)
 	logmsg("web UI on port %d, files from %s\n", port, www_dir);
 	settings_load();
 	upload_load();
+	tour_load();
 	if (pthread_create(&t, NULL, settings_keeper, NULL) == 0)
 		pthread_detach(t);
 	if (pthread_create(&t, NULL, ptz_watchdog, NULL) == 0)
+		pthread_detach(t);
+	if (pthread_create(&t, NULL, tour_thread, NULL) == 0)
 		pthread_detach(t);
 	if (pthread_create(&t, NULL, rec_thread, NULL) == 0)
 		pthread_detach(t);

@@ -28,6 +28,7 @@ Ploča **Snimke**:
 - **Briši starije od** (zadano 14 dana): svakih 10 minuta brišu se sati stariji od toga. Briše samo dok sat kamere ide točno, i nikad ne dira mape snimljene prije nego što je kamera dobila vrijeme (1970, 2023), jer se iz imena takve mape ne zna koliko je stara. Te mape briše se ručno. „Nikad” prepušta brisanje kameri, koja najstarije briše kad se kartica napuni;
 - popis po danima i satima: ▶ pusti snimku umjesto slike uživo (sljedeća minuta istog sata krene sama, **● Uživo** vraća prijenos uživo), ⬇ preuzme je kao `2026-10-19_19-26-18.mp4`, 🗑 obriše snimku, sat ili cijeli dan;
 - **Server (FTP)**: kamera šalje svaku novu snimku na FTP server, u `MAPA/2026-10-19/19-26-18.mp4`.
+- **Kruženje**: strelicama namjesti pogled, upiši koliko dugo se zadržava i klikni **Spremi točku**. **Pokreni kruženje** obilazi točke po redu, a nakon zadnje ide na prvu. Radi na samoj kameri i nastavlja se nakon restarta, a strelice ga zaustavljaju. Točke su u `debug/tour.conf`, bez upisa u flash.
 
 O slanju na server:
 - upisuje se IP adresa servera (kamera nema DNS) u lokalnoj mreži, jer kamera ne vidi ništa izvan nje;

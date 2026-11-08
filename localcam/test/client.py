@@ -55,6 +55,9 @@ def setup(sd):
     # no WEB_PASSWORD yet: the page starts locked; Windows line endings (Notepad)
     with open(os.path.join(sd, "debug", "wifi.conf"), "w", newline="\r\n") as f:
         f.write("HOME_SSID=\nHOME_PASSWORD=x\nAP_PASSWORD=12345678\n")
+    # one good view, the rest must be ignored
+    with open(os.path.join(sd, "debug", "tour.conf"), "w", newline="\r\n") as f:
+        f.write("ON=1\nPOINT=100,20,5\nJUNK\nPOINT=-1,2,3\nPOINT=1,2,0\n")
 
 
 if sys.argv[1] == "--setup":
@@ -453,6 +456,74 @@ time.sleep(1.0)
 check(ptz_state() == "stopped", "motor stops by itself when the browser goes quiet")
 status, _ = get("/ptz?dir=sideways")
 check("400" in status, f"unknown direction refused ({status})")
+
+# patrol: saved views, one after another, and back to the first
+def tour(**fields):
+    return post_json("/tour", fields)
+
+def turn(direction):
+    get("/ptz?dir=" + direction)
+    get("/ptz?dir=stop")
+
+def turns_logged():
+    try:
+        with open(os.path.join(SD, "fake_tour_log")) as f:
+            return f.read().split("\n")[:-1]
+    except FileNotFoundError:
+        return []
+
+j = get_json("/tour")
+check(j["points"] == [{"h": 100, "v": 20, "stay": 5}] and j["on"] == 0,
+      f"tour.conf: only the good view, one view cannot patrol ({j})")
+check(tour(action="del", i=0)["points"] == [], "delete a view")
+check(tour(action="on", on=1)["error"] != "", "patrol needs two views")
+
+turn("left")
+j = tour(action="add", stay=1)
+check(j["error"] == "" and j["points"] == [{"h": 300, "v": 60, "stay": 1}], f"view saved where the camera looks ({j})")
+check(tour(action="add", stay=1)["error"] != "", "the same view is not saved twice in a row")
+turn("right")
+check(len(tour(action="add", stay=1)["points"]) == 2, "second view")
+turn("up")
+j = tour(action="add", stay=1)
+check(j["points"][2] == {"h": 400, "v": 70, "stay": 1}, f"views are kept in order ({j})")
+
+for fields in ({"action": "add", "stay": 0}, {"action": "add", "stay": "abc"}, {"action": "add", "stay": 3601},
+               {"action": "del", "i": 9}, {"action": "stay", "i": 9, "stay": 5}, {"action": "nope"}):
+    turn("right")
+    check(tour(**fields)["error"] != "", f"refused: {fields}")
+turn("left"), turn("left"), turn("left"), turn("left")   # back to where the views are
+check(len(get_json("/tour")["points"]) == 3, "refused changes saved nothing")
+status, _ = post("/tour", {"action": "on", "on": 1}, token=False)
+check("403" in status and get_json("/tour")["on"] == 0, f"POST without X-Localcam -> 403 ({status})")
+
+j = tour(action="on", on=1)
+check(j["on"] == 1, f"patrol on ({j})")
+check(wait_for(lambda: len(turns_logged()) >= 4, 25), f"patrol goes round ({turns_logged()})")
+check(turns_logged()[:4] == ["300 60", "400 60", "400 70", "300 60"],
+      f"in order, after the last comes the first ({turns_logged()})")
+_, body = get("/status")
+check(b"--- patrol\non, 3 views" in body, "GET /status shows the patrol")
+check(tour(action="add", stay=1)["error"] != "", "no new view while on patrol")
+conf = open(os.path.join(SD, "debug", "tour.conf")).read()
+check(conf == "ON=1\nPOINT=300,60,1\nPOINT=400,60,1\nPOINT=400,70,1\n", f"kept on the card ({conf!r})")
+
+get("/ptz?dir=left")
+get("/ptz?dir=stop")
+check(get_json("/tour")["on"] == 0, "an arrow stops the patrol")
+time.sleep(1.5)
+moves = len(turns_logged())
+time.sleep(3)
+check(len(turns_logged()) == moves, "and no more moves after it")
+check(open(os.path.join(SD, "debug", "tour.conf")).read().startswith("ON=0\n"), "stopped for good: ON=0 on the card")
+j = tour(action="stay", i=1, stay=7)
+check(j["points"][1]["stay"] == 7, f"change how long a view lasts ({j})")
+tour(action="on", on=1)
+j = tour(action="del", i=0)
+check(len(j["points"]) == 2 and j["on"] == 1, f"deleting a view keeps the patrol going ({j})")
+j = tour(action="del", i=0)
+check(len(j["points"]) == 1 and j["on"] == 0, f"one view left: the patrol stops ({j})")
+tour(action="del", i=0)
 
 # slow link: a reader that stalls must not build up delay; frames are dropped
 # and the stream resumes on a key frame

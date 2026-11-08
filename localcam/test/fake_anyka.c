@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -113,11 +114,57 @@ int ak_misc_photosensitive_set_status_ex(int mode)
 	return mode >= 0 && mode <= 2 ? 0 : -1;
 }
 
-/* Pan/tilt, as called by the Yi app. */
+/* The motors: every arrow command moves one step, a turn takes 300 ms. */
+static int motor_h = 500, motor_v = 50;
+static struct timeval motor_done;
+
+/* Pan/tilt, as called by the Yi app. Directions: 1 up, 2 down, 3 left, 4 right. */
 int yi_p2p_on_ptz_direction_ctrl(int direction, uint32_t speed)
 {
 	(void)speed;
+	if (direction == 1) motor_v += 10;
+	if (direction == 2) motor_v -= 10;
+	if (direction == 3) motor_h -= 100;
+	if (direction == 4) motor_h += 100;
 	return direction >= 1 && direction <= 4 ? 0 : -1;
+}
+
+int ak_drv_ptz_get_h_cur_pos(void) { return motor_h; }
+int ak_drv_ptz_get_v_cur_pos(void) { return motor_v; }
+
+int ak_drv_ptz_get_status(unsigned int axis, int *status)
+{
+	struct timeval now;
+
+	if (axis > 1)
+		return -1;
+	gettimeofday(&now, NULL);
+	*status = timercmp(&now, &motor_done, <) ? 2 : 1;
+	return 0;
+}
+
+/* Every call goes to $LOCALCAM_SD/fake_tour_log, so the test can see the order. */
+int ak_drv_ptz_turn_to_pos(int h, int v)
+{
+	char path[200], line[32];
+	const char *sd = getenv("LOCALCAM_SD");
+	struct timeval now, turn = { 0, 300000 };
+	int f, n;
+
+	motor_h = h;
+	motor_v = v;
+	gettimeofday(&now, NULL);
+	timeradd(&now, &turn, &motor_done);
+	if (!sd)
+		return 0;
+	snprintf(path, sizeof(path), "%s/fake_tour_log", sd);
+	f = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	if (f >= 0) {
+		n = snprintf(line, sizeof(line), "%d %d\n", h, v);
+		write(f, line, n);
+		close(f);
+	}
+	return 0;
 }
 
 int yi_p2p_on_ptz_direction_ctrl_stop(void)

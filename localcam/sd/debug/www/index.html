@@ -82,8 +82,17 @@
 
   details > summary { cursor: pointer; list-style: none; }
   details > summary::-webkit-details-marker { display: none; }
-  #ftp > summary { display: flex; align-items: center; gap: 8px; font-weight: 600; }
-  #ftp > summary .small { font-weight: normal; margin-left: auto; text-align: right; }
+  #ftp > summary, #tour > summary { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+  #ftp > summary .small, #tour > summary .small { font-weight: normal; margin-left: auto; text-align: right; }
+  button:disabled { opacity: 0.4; cursor: default; }
+  #tour-list { list-style: none; margin: 10px 0; padding: 0; }
+  #tour-list:empty { margin: 0; }
+  #tour-list li { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+  #tour-list .num { width: 24px; font-variant-numeric: tabular-nums; color: var(--muted); }
+  #tour-list li.at .num { color: var(--live); font-weight: 600; }
+  #tour-list label { margin-right: auto; }
+  #tour input[type="number"] { width: 76px; }
+  #tour .row + .row { margin-top: 8px; }
   .form { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin-top: 12px; }
   .form label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); grid-column: span 3; }
   .form .host { grid-column: span 4; }
@@ -167,6 +176,20 @@
         <div class="small wide" id="ftp-msg"></div>
         <div class="small muted wide">Svaka snimka ide u mapa/2026-10-19/19-26-18.mp4. Na kartici ostaje dok je ne obriše pravilo iznad.</div>
       </form>
+    </details>
+
+    <details class="card" id="tour" open>
+      <summary>Kruženje <span class="small muted" id="tour-state"></span></summary>
+      <ol id="tour-list"></ol>
+      <div class="row" style="margin-top: 12px">
+        <label class="small muted">Zadržavanje <input id="tour-stay" type="number" min="1" max="3600" value="20"> s</label>
+        <button id="tour-add" title="Dodaj pogled koji se sada vidi kao sljedeću točku">+ Spremi točku</button>
+      </div>
+      <div class="row">
+        <button id="tour-on" aria-pressed="false" disabled>Pokreni kruženje</button>
+      </div>
+      <div class="small" id="tour-msg"></div>
+      <div class="small muted">Strelicama namjesti pogled i spremi točku. Nakon zadnje točke kamera ide na prvu. Strelice zaustavljaju kruženje.</div>
     </details>
 
     <div class="list-head">
@@ -389,7 +412,7 @@
   const SANE = new Date(2026, 8, 21);  // earlier dates mean the camera's clock was not set
   const dayNames = ['nedjelja', 'ponedjeljak', 'utorak', 'srijeda', 'četvrtak', 'petak', 'subota'];
   let playing = null;  // { dir, file, li } while a recording is shown instead of the live picture
-  let listLoaded = false, panelTimer = null;
+  let listLoaded = false, panelTimer = null, tourTimer = null;
 
   const el = (tag, props) => Object.assign(document.createElement(tag), props);
   const two = n => String(n).padStart(2, '0');
@@ -427,9 +450,12 @@
     document.body.classList.toggle('panel-open', open);
     try { localStorage.setItem('panel', open ? '1' : '0'); } catch (e) {}
     clearInterval(panelTimer);
+    clearInterval(tourTimer);
     if (!open) return;
     refreshRecord();
     refreshUpload();
+    refreshTour();
+    tourTimer = setInterval(refreshTour, 3000);
     if (!listLoaded) loadList();
     panelTimer = setInterval(() => { refreshRecord(); refreshUpload(); }, 10000);
   }
@@ -534,6 +560,52 @@
       say(text, 'ok');
     } catch (err) { say('Nije uspjelo: ' + err.message, 'error'); }
   });
+
+  // Patrol: the saved views, one after another; after the last comes the first.
+  const tourList = document.getElementById('tour-list'), tourOn = document.getElementById('tour-on');
+  const tourStay = document.getElementById('tour-stay'), tourMsg = document.getElementById('tour-msg');
+  let tourShown = null;
+  function tourSay(text, cls) {
+    tourMsg.textContent = text;
+    tourMsg.className = 'small ' + (cls || '');
+  }
+  function tourPoint(p, i) {
+    const li = el('li');
+    const stay = el('input', { type: 'number', min: 1, max: 3600, value: p.stay });
+    const label = el('label', { className: 'small muted' });
+    label.append('Zadrži ', stay, ' s');
+    stay.addEventListener('change', () => tourApi({ action: 'stay', i, stay: stay.value }));
+    const del = el('button', { className: 'icon del', title: 'Obriši točku', textContent: '🗑' });
+    del.addEventListener('click', () => tourApi({ action: 'del', i }));
+    li.append(el('span', { className: 'num', textContent: (i + 1) + '.' }), label, del);
+    return li;
+  }
+  function showTour(s) {
+    const shown = JSON.stringify(s.points);
+    const typing = document.activeElement.tagName === 'INPUT' && tourList.contains(document.activeElement);
+    if (shown !== tourShown && !typing) {  // a refresh must not undo the user's typing
+      tourShown = shown;
+      tourList.replaceChildren(...s.points.map(tourPoint));
+    }
+    [...tourList.children].forEach((li, i) => li.classList.toggle('at', !!s.on && i === s.at));
+    tourOn.setAttribute('aria-pressed', String(!!s.on));
+    tourOn.textContent = s.on ? 'Zaustavi kruženje' : 'Pokreni kruženje';
+    tourOn.disabled = !s.on && s.points.length < 2;
+    document.getElementById('tour-state').textContent =
+      s.on ? (s.at >= 0 ? `točka ${s.at + 1} od ${s.points.length}` : 'kreće…') : 'isključeno';
+  }
+  async function refreshTour() {
+    try { showTour(await getJson('/tour')); } catch (e) {}
+  }
+  async function tourApi(fields) {
+    try {
+      const s = await api('/tour', fields);
+      tourSay(s.error, 'error');
+      showTour(s);
+    } catch (e) { tourSay('Nije uspjelo: ' + e.message, 'error'); }
+  }
+  document.getElementById('tour-add').addEventListener('click', () => tourApi({ action: 'add', stay: tourStay.value }));
+  tourOn.addEventListener('click', () => tourApi({ action: 'on', on: tourOn.getAttribute('aria-pressed') === 'true' ? 0 : 1 }));
 
   // The list: days, hours in a day, minutes in an hour (loaded when opened).
   function delButton(question, p, node) {
