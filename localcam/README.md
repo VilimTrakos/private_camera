@@ -80,7 +80,7 @@ Postavke na vrhu `config.sh`: `QUIET`, `STOP_FTP` (0 = FTP ostaje, s lozinkom; b
 
 ## Provjera
 
-`debug/localcam.log` na kartici: što je zamijenjeno, na koju se mrežu kamera spojila, svaki start i kraj `anyka_ipc`. Na serijskoj konzoli redovi `[localcam] ...`.
+`debug/localcam.log` na kartici: što je zamijenjeno, na koju se mrežu kamera spojila, svaki start i kraj `anyka_ipc`; piše se ispočetka pri svakom paljenju. `debug/events.log` ostaje preko restarta (iznad 256 KB postaje `events.log.old`): svi redovi `[localcam]` s datumom (brisanja, namještanje sata, lozinka) i iz `watch.sh` paljenje, kartica nemontirana ili nečitljiva te svaki pad broja satnih mapa u `record/` (i kad briše `anyka_ipc`). Na serijskoj konzoli redovi `[localcam] ...`.
 
 Bez kartice i UART-a: **http://ADRESA/status** pokazuje uptime, rute (ne smije biti default rute), DNS (prazan), Wi-Fi signal, mountove, motore, snimanje, slanje na server i gledatelje.
 

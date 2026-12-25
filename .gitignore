@@ -22,3 +22,9 @@
 /localcam/sd/debug/camera.conf
 /localcam/sd/debug/upload.conf
 /localcam/sd/debug/upload.state
+
+# FTP lozinka kamere i datoteke skinute s nje (kamera_ftp.sh)
+/.ftp_lozinka
+/ftp/
+# Snimke skinute s kartice
+/snimke/

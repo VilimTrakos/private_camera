@@ -175,6 +175,9 @@ static void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
  */
 #define LOG_FILE  "/tmp/localcam.log"
 #define LOG_LIMIT (64 * 1024)
+#define EVENTS_LIMIT (256 * 1024)
+
+static void events_log(const char *line, int n);
 
 static void logmsg(const char *fmt, ...)
 {
@@ -204,6 +207,36 @@ static void logmsg(const char *fmt, ...)
 			close(f);
 		}
 	}
+	events_log(buf, n);
+}
+
+/*
+ * The same line, dated, in debug/events.log on the card: /tmp is gone after a
+ * restart. Opened and closed each time, as anyka_ipc's remount kills whoever
+ * holds a file on the card open. Past EVENTS_LIMIT it becomes events.log.old.
+ */
+static void events_log(const char *line, int n)
+{
+	char path[160], old[168], date[24];
+	time_t now = time(NULL);
+	struct tm tm;
+	int f;
+
+	snprintf(path, sizeof(path), "%s/debug/events.log", sd_dir);
+	f = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	if (f < 0)
+		return;
+	if (lseek(f, 0, SEEK_END) > EVENTS_LIMIT) {
+		close(f);
+		snprintf(old, sizeof(old), "%s.old", path);
+		rename(path, old);
+		if ((f = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644)) < 0)
+			return;
+	}
+	strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S ", localtime_r(&now, &tm));
+	write(f, date, strlen(date));
+	write(f, line, n);
+	close(f);
 }
 
 /* ---------- sessions ---------- */
